@@ -133,6 +133,101 @@ rm -f big.bin
 t "dry-run masks the token"                 0 "!123456:FULLSECRETTOKEN" -- ./telegram -t "123456:FULLSECRETTOKEN" -c 1 -n hi
 t "verbose masks the token"                 0 "!123456:FULLSECRETTOKEN" -- ./telegram -t "123456:FULLSECRETTOKEN" -c 1 -n -v hi
 
+### Isolated service config (-g), fd 3 curl URL, idempotent -e, and -u ########
+printf 'TELEGRAM_TOKEN="999888:SYNTHETIC_SVC_TOKEN"\nTELEGRAM_CHAT="424242"\n' > svc.conf
+printf 'CHATS=(111111)\nTELEGRAM_TOKEN="000:WRONG_DEFAULT_TOKEN"\n' > .telegram.sh.conf
+
+t "-g ignores default configs and TELEGRAM_CHAT env" 0 "chat_id=424242" -- env TELEGRAM_CHAT=777777 TELEGRAM_TOKEN=000:WRONG_ENV ./telegram -g svc.conf -n hi
+t "-g does not use default config chats"    0 "!chat_id=111111" -- env TELEGRAM_CHAT=777777 ./telegram -g svc.conf -n hi
+t "-g does not use env TELEGRAM_CHAT"       0 "!chat_id=777777" -- env TELEGRAM_CHAT=777777 ./telegram -g svc.conf -n hi
+t "-g missing file fails immediately"       1 "Cannot read config file" -- ./telegram -g no-such-svc.conf -n hi
+t "-g directory fails immediately"          1 "Cannot read config file" -- ./telegram -g . -n hi
+printf 'false\n' > broken.conf
+t "-g failing config fails immediately"     1 "Invalid config file" -- ./telegram -g broken.conf -n hi
+rm -f .telegram.sh.conf broken.conf
+
+# Mock curl binary to verify:
+# 1) token NEVER appears in child curl's argv ($@) or stderr/stdout logs on send, edit, and getUpdates
+# 2) stdin still delivers message text while /dev/fd/3 delivers the URL
+# 3) -e treats 400 "message is not modified" as idempotent exit 0 (still printing msgid with -I)
+# 4) -e fails permanently on 400 "message to edit not found"
+# 5) -u passes offset and timeout to getUpdates
+mkdir -p mockbin
+cat > mockbin/curl << 'EOF'
+#!/bin/bash
+printf 'ARGV:%s\n' "$*" > "$MOCK_LOG.argv"
+cat /dev/fd/3 > "$MOCK_LOG.fd3"
+if [ "${MOCK_READ_STDIN:-1}" = "1" ]; then
+	cat > "$MOCK_LOG.stdin"
+fi
+printf '%s\n' "$MOCK_RESP"
+exit "${MOCK_EXIT:-0}"
+EOF
+chmod +x mockbin/curl
+
+t "send hides token from curl argv and prints msgid" 0 "msgid 424242 77" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_send" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":77}}' \
+	./telegram -g svc.conf -I -H -D "hello board"
+t "send curl argv has no synthetic token"   0 "!SYNTHETIC_SVC_TOKEN" -- cat m_send.argv
+t "send fd3 carries target sendMessage URL" 0 "bot999888:SYNTHETIC_SVC_TOKEN/sendMessage" -- cat m_send.fd3
+t "send stdin carries message body"         0 "hello board" -- cat m_send.stdin
+
+t "-e message is not modified exits 0 and keeps msgid" 0 "msgid 424242 77" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_same" \
+	MOCK_RESP='{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}' \
+	./telegram -g svc.conf -I -H -D -e 424242:77 "hello board"
+t "-e without jq also treats message is not modified as 0" 0 "msgid 424242 77" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_nojq" \
+	MOCK_RESP='{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}' \
+	./telegram -g svc.conf -j -I -e 424242:77 "hello board"
+t "edit curl argv has no synthetic token"   0 "!SYNTHETIC_SVC_TOKEN" -- cat m_edit_same.argv
+t "edit fd3 carries editMessageText URL"    0 "bot999888:SYNTHETIC_SVC_TOKEN/editMessageText" -- cat m_edit_same.fd3
+t "-e accepts @channel:msgid target"        0 "msgid @my_chan_01 77" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_chan" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":77}}' \
+	./telegram -g svc.conf -I -H -e @my_chan_01:77 "hello channel"
+
+t "-e deleted message exits 1 permanently"  1 "message to edit not found - permanent" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_gone" \
+	MOCK_RESP='{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}' \
+	./telegram -g svc.conf -a 3 -e 424242:77 "hello board"
+t "edit failure output masks synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_leak" \
+	MOCK_RESP='{"ok":false,"error_code":400,"description":"Echo 999888:SYNTHETIC_SVC_TOKEN"}' \
+	bash -c './telegram -g svc.conf -e 424242:77 "hi" 2>&1 || true'
+
+t "-u getUpdates with -o and -w outputs JSON" 0 '"update_id":105' -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_upd" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":true,"result":[{"update_id":105,"message":{"message_id":9,"text":"1"}}]}' \
+	./telegram -g svc.conf -u -o 105 -w 15
+t "getUpdates curl argv has no synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_upd.argv
+t "getUpdates curl argv extends max-time for -w" 0 "--max-time 30" -- cat m_upd.argv
+t "getUpdates fd3 carries offset and timeout" 0 "&offset=105&timeout=15" -- cat m_upd.fd3
+t "-u API failure exits 1 and masks token"  1 "!SYNTHETIC_SVC_TOKEN" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_upd_err" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":false,"error_code":401,"description":"Unauthorized 999888:SYNTHETIC_SVC_TOKEN"}' \
+	./telegram -g svc.conf -u -o 1
+t "invalid -o offset exits 2"               2 "Invalid -o offset" -- ./telegram -g svc.conf -u -o abc
+t "invalid -w timeout exits 2"              2 "Invalid -w timeout" -- ./telegram -g svc.conf -u -w -5
+
+: > "avatar.jpg"
+t "-A without -c calls setMyProfilePhoto"   0 - -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_av_bot" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":true,"result":true}' \
+	./telegram -g svc.conf -A avatar.jpg
+t "bot avatar curl argv has no synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_av_bot.argv
+t "bot avatar fd3 carries setMyProfilePhoto" 0 "bot999888:SYNTHETIC_SVC_TOKEN/setMyProfilePhoto" -- cat m_av_bot.fd3
+
+t "-A with -c calls setChatPhoto"           0 - -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_av_chat" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":true,"result":true}' \
+	./telegram -g svc.conf -c -100555 -A avatar.jpg
+t "chat avatar curl argv has no synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_av_chat.argv
+t "chat avatar fd3 carries setChatPhoto"    0 "bot999888:SYNTHETIC_SVC_TOKEN/setChatPhoto" -- cat m_av_chat.fd3
+
+rm -rf mockbin svc.conf m_send* m_edit* m_upd* m_av* avatar.jpg
+
 ### Summary ###################################################################
 echo
 echo "passed: $PASS, failed: $FAIL"

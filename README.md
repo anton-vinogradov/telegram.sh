@@ -79,7 +79,8 @@ telegram [options] [message]
 |--------|-------------|
 | `-t <TOKEN>` | Bot token to use (see [Configuration](#configuration)). |
 | `-c <CHAT_ID>` | Recipient chat. **Repeatable** — send to several chats at once. |
-| `-e <CHAT:MSGID>` | **Edit** an existing message instead of sending. Repeatable; replaces `-c`. With `-V`/`-i`/`-f` the message *becomes* that media (`editMessageMedia` — this also turns a plain text message into a media message); with text only, the text is replaced (`editMessageText`). |
+| `-g <FILE>` | Load **only** this config file (isolated service mode). Ignores default config files and inherited `TELEGRAM_*` environment variables; exits non-zero if `FILE` cannot be read. |
+| `-e <CHAT:MSGID>` | **Edit** an existing message instead of sending. Repeatable; replaces `-c`. With `-V`/`-i`/`-f` the message *becomes* that media (`editMessageMedia` — this also turns a plain text message into a media message); with text only, the text is replaced (`editMessageText`). An unchanged edit (`message is not modified`) succeeds as a no-op (`exit 0`). |
 | `-I` | Print `msgid <chat> <message_id>` for every delivered message, so you can `-e` it later. |
 | `-q <DIR>` | **Queue on failure** (store-and-forward): recipients that still fail after all retries are written to `DIR` as queue files. See [Offline queue](#offline-queue). |
 | `-d <DIR>` | **Drain** a queue directory: replay every queued delivery (oldest first, under a lock). |
@@ -88,6 +89,7 @@ telegram [options] [message]
 | `-p` | Deliver to all recipients **in parallel** (independently) instead of sequentially. |
 | `-f <FILE>` | Send a file. |
 | `-i <FILE>` | Send a file as an image (must be a real image). |
+| `-A <FILE>` | Set a JPG avatar: sets the bot's own profile photo (`setMyProfilePhoto`), or with explicit `-c <CHAT_ID>` sets that group/channel's photo (`setChatPhoto`). |
 | `-V <FILE>` | Send a file as a video. |
 | `-M` | Enable **Markdown** parsing. |
 | `-H` | Enable **HTML** parsing. |
@@ -98,6 +100,9 @@ telegram [options] [message]
 | `-N` | Silent notification (no sound). |
 | `-l` | List known chat ids. |
 | `-m` | Print the last received message: `<Message ID> <Sender ID> <Chat ID> <Text>`. |
+| `-u` | Fetch incoming message updates as raw JSON from `getUpdates` (combine with `-o` and `-w`). |
+| `-o <OFFSET>` | Update offset for `-u` (acknowledges all updates with `update_id < OFFSET`). |
+| `-w <SECONDS>` | Long-polling wait timeout in seconds for `-u` (default: `0`). |
 | `-R` | Receive a file that was sent to the bot. |
 
 **Debugging options**
@@ -167,7 +172,7 @@ earlier ones**, so you can set global defaults and override per call:
 3. `~/.telegram.sh.conf`
 4. `./.telegram.sh.conf` (next to the script)
 5. Environment variables `TELEGRAM_TOKEN` and `TELEGRAM_CHAT`
-6. Command-line options `-t` and `-c`
+6. Command-line options `-t` and `-c` (or an isolated service config via `-g <FILE>`, which loads **only** `<FILE>` and ignores sources 1–5)
 
 A config file is plain shell:
 
@@ -184,7 +189,9 @@ CHATS=(12345678 23456789 34567)
 ```
 
 > ⚠️ Keep your bot token secret. Config files with a token should not be
-> world-readable. (`-v` and dry-run output mask the token since 0.10.)
+> world-readable. (`-v` and dry-run output mask the token since 0.10, and since
+> 0.13 the request URL is passed to `curl` via `/dev/fd/3` so the token never
+> appears in `curl`'s command-line arguments.)
 
 ### Proxy
 
@@ -388,6 +395,23 @@ docker run --rm telegram -t <TOKEN> -c <CHAT_ID> "Hello from Docker."
 ```
 
 ## Changelog
+
+### 0.13
+- **Isolated service config (`-g <file>`):** loads *only* `<file>`, fails fast
+  if `<file>` cannot be read or fails validation, and ignores default user/host
+  configs as well as inherited `TELEGRAM_*` environment variables.
+- **Token hidden from child `curl` `argv`:** Bot API URLs are passed to `curl`
+  via `--config /dev/fd/3` while keeping `stdin` free for message bodies, so
+  the bot token does not appear in `ps` process listings.
+- **Idempotent `-e`:** `400 Bad Request: message is not modified` on `-e` is
+  treated as a no-op success (`exit 0`, still emitting `msgid <chat> <id>` when
+  `-I` is given).
+- **Raw update polling (`-u`, `-o <offset>`, `-w <seconds>`):** fetch incoming
+  updates (`message`, `channel_post`, `my_chat_member`) from `getUpdates` with
+  offset acknowledgement and long-poll timeout adjustment.
+- **Bot & chat avatar (`-A <file>`):** set the bot's profile photo via
+  `setMyProfilePhoto` or a target group/channel photo via `setChatPhoto` when
+  `-c` is given.
 
 ### 0.12
 - **Offline queue (store-and-forward):** `-q <dir>` writes every recipient that

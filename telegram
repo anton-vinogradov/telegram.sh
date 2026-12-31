@@ -13,11 +13,14 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-VERSION="0.12"
+VERSION="0.13"
 TOKEN=""
 CHATS=()
+CONFIG_FILE=""
 EDIT_TARGETS=()
 PRINT_MSG_ID=false
+UPDATES_OFFSET=""
+UPDATES_TIMEOUT=""
 QUEUE_DIR=""
 DRAIN_DIR=""
 MAX_AGE=0
@@ -25,6 +28,7 @@ DEBUG=false
 DRY_RUN=false
 
 IMAGE_FILE=""
+AVATAR_FILE=""
 DOCUMENT_FILE=""
 VIDEO_FILE=""
 PARSE_MODE=""
@@ -57,6 +61,8 @@ function help {
 	echo "OPTIONS are:"
 	echo "    -t <TOKEN>       Telegram bot token to use. See ENVIRONMENT for more information."
 	echo "    -c <CHAT_ID>     Chat to use as recipient. Can be given more than once. See ENVIRONMENT for more information."
+	echo "    -g <FILE>        Load ONLY this config file (isolated service mode). Ignores default config files"
+	echo "                     and inherited TELEGRAM_* environment variables; exits non-zero if FILE cannot be read."
 	echo "    -e <CHAT:MSGID>  Edit an existing message instead of sending a new one. Can be given more than once;"
 	echo "                     replaces -c recipients. With -V/-i/-f the message becomes that media (editMessageMedia -"
 	echo "                     this also turns a plain text message into a media message); with text only, the text is"
@@ -78,6 +84,8 @@ function help {
 	echo "    -p               Deliver to all recipients in parallel (independently) instead of one after another."
 	echo "    -f <FILE>        Sends file."
 	echo "    -i <FILE>        Sends file as image. This will fail if the file isn't an actual image file."
+	echo "    -A <FILE>        Sets a JPG avatar: sets the bot's own profile photo (setMyProfilePhoto), or with"
+	echo "                     explicit -c <CHAT_ID> sets the photo of that group/channel (setChatPhoto)."
 	echo "    -V <FILE>        Sends file as video."
 	echo "    -M               Enables Markdown processing at telegram."
 	echo "    -H               Enables HTML processing at telegram."
@@ -92,6 +100,9 @@ function help {
 	echo "    -N               Disables notifications on clients. Users will receive a notification with no sound."
 	echo "                     Can also be set in config as TELEGRAM_DISABLE_NOTIFICATION=true (see ENVIRONMENT)"
 	echo "    -m               Outputs the last received message. Format is: <Message ID> <Sender ID> <Chat ID> <Text>"
+	echo "    -u               Fetch incoming message updates as raw JSON from getUpdates (combine with -o and -w)."
+	echo "    -o <OFFSET>      Update offset for -u (acknowledges all updates with update_id < OFFSET)."
+	echo "    -w <SECONDS>     Long-polling wait timeout in seconds for -u (default: 0)."
 	echo
 	echo "DEBUGGING OPTIONS are:"
 	echo "    -v               Display lots of more or less useful information."
@@ -107,8 +118,9 @@ function help {
 	echo "      3) user-local in ~/.telegram.sh.conf"
 	echo "      4) relative to this script in $(dirname "$0")/.telegram.sh.conf"
 	echo "      5) via environment variables TELEGRAM_TOKEN and TELEGRAM_CHAT"
-	echo "      6) via options -t and -c"
+	echo "      6) via options -t and -c (or an isolated config file via -g <FILE>)"
 	echo "    Later methods overwrite earlier settings, so you can easily override global settings."
+	echo "    With -g <FILE>, default config files and inherited TELEGRAM_* environment variables are ignored."
 	echo "    Please be aware that you should keep your telegram token secret!"
 	echo
 	exit
@@ -119,10 +131,78 @@ function version {
 	echo "by Fabian Schlenz"
 }
 
+# Escape a URL for curl's --config parser (`url = "..."`), so the bot token
+# is passed via file descriptor 3 and never appears in curl's argv (`ps aux`).
+function curl_config_url {
+	local u="$1"
+	u="${u//\\/\\\\}"
+	u="${u//\"/\\\"}"
+	u="${u//$'\n'/\\n}"
+	u="${u//$'\r'/\\r}"
+	u="${u//$'\t'/\\t}"
+	printf 'url = "%s"\n' "$u"
+}
+
+# curl's --form parser accepts a quoted filename after @ ("..."), which makes
+# spaces, commas and semicolons in paths safe. Escape per curl's quoting rules.
+function form_file_arg {
+	local path="$2"
+	path="${path//\\/\\\\}"
+	path="${path//\"/\\\"}"
+	printf '%s=@"%s"' "$1" "$path"
+}
+
+# Classify one Bot API HTTP call.
+#   Args:  <curl_exit_status> <response_body>
+#   Sets:  SEND_ERROR     - empty on success, else a human-readable reason
+#          SEND_RETRYABLE - "true" only for transient failures worth retrying
+#          RETRY_AFTER    - seconds requested by Telegram on 429 (0 otherwise)
+evaluate_response() {
+	local status="$1" response="$2" ok code desc
+	SEND_ERROR=""; SEND_RETRYABLE=false; RETRY_AFTER=0
+
+	# curl itself failed (network / proxy / timeout) -> always transient.
+	if [ "$status" -ne 0 ]; then
+		SEND_ERROR="curl error (exit $status)"
+		SEND_RETRYABLE=true
+		return
+	fi
+
+	if [ "$HAS_JQ" = true ]; then
+		ok=$(jq -r '.ok' <<< "$response" 2>/dev/null)
+		code=$(jq -r '.error_code // empty' <<< "$response" 2>/dev/null)
+		desc=$(jq -r '.description // empty' <<< "$response" 2>/dev/null)
+		RETRY_AFTER=$(jq -r '.parameters.retry_after // 0' <<< "$response" 2>/dev/null)
+	else
+		[[ "$response" == '{"ok":true'* ]] && ok=true || ok=false
+		code=$(sed -n 's/.*"error_code":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
+		RETRY_AFTER=$(sed -n 's/.*"retry_after":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
+		desc="$response"
+	fi
+	[[ "$RETRY_AFTER" =~ ^[0-9]+$ ]] || RETRY_AFTER=0
+
+	[ "$ok" = true ] && return   # success
+
+	# Editing a message with identical content returns HTTP 400 "Bad Request:
+	# message is not modified" - treat that no-op edit as idempotent success.
+	if [ "${EDIT_MODE:-false}" = true ] && [ "$code" = 400 ] && [[ "$desc" == *[Mm]"essage is not modified"* ]]; then
+		return
+	fi
+
+	SEND_ERROR="Telegram error${code:+ $code}${desc:+: $desc}"
+	# Retry only transient API failures: 429 (rate limit) and 5xx (server side).
+	# Other errors (400/401/403/404 ...) are permanent -> fail fast, no retry.
+	# If the code can't be determined, be safe and treat it as retryable.
+	if [ "$code" = 429 ] || [[ "$code" =~ ^5[0-9][0-9]$ ]] || [ -z "$code" ]; then
+		SEND_RETRYABLE=true
+	fi
+}
+
 function list_chats {
-	log "$URL$TOKEN"
+	local target_url="$URL$TOKEN/getUpdates"
+	log "$target_url"
 	# shellcheck disable=SC2086 # CURL_OPTIONS word splitting is documented
-	response=$(curl $CURL_OPTIONS "$URL$TOKEN/getUpdates")
+	response=$(curl $CURL_OPTIONS --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
 	log "$response"
 
 	if [ "$HAS_JQ" = true ]; then
@@ -130,7 +210,7 @@ function list_chats {
 		echo "If there are no chats or the chat you are looking for isn't there, run this command again"
 		echo "after sending a message to your bot via telegram."
 		echo
-		jq -r '[.result[] | (.message // .edited_message // .channel_post // empty).chat | select(. != null)] | unique_by(.id) | .[] | "\(.id) - \(.title // ([.first_name, .last_name] | map(select(. != null)) | join(" ")))\(if .username then " (@" + .username + ")" else "" end)"' 2>/dev/null <<< "$response" || {
+		jq -r '[.result[] | (.message // .edited_message // .channel_post // .my_chat_member // empty).chat | select(. != null)] | unique_by(.id) | .[] | "\(.id) - \(.title // ([.first_name, .last_name] | map(select(. != null)) | join(" ")))\(if .username then " (@" + .username + ")" else "" end)"' 2>/dev/null <<< "$response" || {
 			echo "Could not parse response from Telegram."
 			echo "Response was: $response"
 			exit 1
@@ -156,8 +236,9 @@ function receive_message {
 		exit 1
 	fi
 	
+	local target_url="$URL$TOKEN/getUpdates?allowed_updates=message"
 	# shellcheck disable=SC2086 # CURL_OPTIONS word splitting is documented
-	result=$(curl $CURL_OPTIONS "$URL$TOKEN/getUpdates?allowed_updates=message")
+	result=$(curl $CURL_OPTIONS --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
 	log "$result"
 	if [ "$(jq '.result' <<< "$result")" = "[]" ]; then
 		echo "No recent messages."
@@ -165,6 +246,77 @@ function receive_message {
 	fi
 	
 	jq -r '.result[-1].message | [(.message_id|tostring), (.from.id|tostring), (.chat.id|tostring), .text] | join(" ")' <<< "$result"
+}
+
+function fetch_updates {
+	local qs="allowed_updates=%5B%22message%22%2C%22channel_post%22%2C%22my_chat_member%22%5D" target_url args response status
+	[ -n "$UPDATES_OFFSET" ]  && qs+="&offset=$UPDATES_OFFSET"
+	[ -n "$UPDATES_TIMEOUT" ] && qs+="&timeout=$UPDATES_TIMEOUT"
+	target_url="$URL$TOKEN/getUpdates?$qs"
+	log "$target_url"
+
+	# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
+	args=($CURL_OPTIONS)
+	if [ -n "$UPDATES_TIMEOUT" ] && [ "$UPDATES_TIMEOUT" -gt 0 ]; then
+		args+=(--max-time "$((UPDATES_TIMEOUT + 15))")
+	fi
+
+	if [ "$DRY_RUN" = true ]; then
+		echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
+		return 0
+	fi
+
+	response=$(curl "${args[@]}" --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
+	status=$?
+	log "Response was: $response"
+	evaluate_response "$status" "$response"
+	if [ -n "$SEND_ERROR" ]; then
+		echo "getUpdates failed: $(mask_token "$SEND_ERROR")" >&2
+		exit 1
+	fi
+	printf '%s\n' "$response"
+}
+
+function set_avatar {
+	check_file "$AVATAR_FILE" 10
+	local args response status target_url cid failed=0
+	if [ ${#CLI_CHATS[@]} -gt 0 ]; then
+		target_url="$URL$TOKEN/setChatPhoto"
+		for cid in "${CLI_CHATS[@]}"; do
+			# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
+			args=($CURL_OPTIONS --form-string "chat_id=$cid" --form "$(form_file_arg photo "$AVATAR_FILE")")
+			if [ "$DRY_RUN" = true ]; then
+				echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
+				continue
+			fi
+			response=$(curl "${args[@]}" --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
+			status=$?
+			log "Response was: $response"
+			evaluate_response "$status" "$response"
+			if [ -n "$SEND_ERROR" ]; then
+				echo "Chat $cid: $(mask_token "$SEND_ERROR")" >&2
+				failed=1
+			fi
+		done
+		return "$failed"
+	fi
+
+	target_url="$URL$TOKEN/setMyProfilePhoto"
+	# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
+	args=($CURL_OPTIONS --form-string 'photo={"type":"static","photo":"attach://tgavatar"}' --form "$(form_file_arg tgavatar "$AVATAR_FILE")")
+	if [ "$DRY_RUN" = true ]; then
+		echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
+		return 0
+	fi
+	response=$(curl "${args[@]}" --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
+	status=$?
+	log "Response was: $response"
+	evaluate_response "$status" "$response"
+	if [ -n "$SEND_ERROR" ]; then
+		echo "setMyProfilePhoto failed: $(mask_token "$SEND_ERROR")" >&2
+		return 1
+	fi
+	return 0
 }
 		
 
@@ -174,8 +326,9 @@ function receive_file {
 		exit 1
 	fi
 
+	local updates_url="$URL$TOKEN/getUpdates?allowed_updates=message"
 	# shellcheck disable=SC2086 # CURL_OPTIONS word splitting is documented
-	result=$(curl $CURL_OPTIONS "$URL$TOKEN/getUpdates?allowed_updates=message")
+	result=$(curl $CURL_OPTIONS --config /dev/fd/3 3<<< "$(curl_config_url "$updates_url")")
 	log "$result"
 	# {"ok":true,"result":[
 	#   {
@@ -196,8 +349,9 @@ function receive_file {
 	# The name comes from the sender - strip any path components.
 	file_name="${file_name//\//_}"
 	log "file_name: $file_name"
+	local getfile_url="$URL$TOKEN/getFile?file_id=$file_id"
 	# shellcheck disable=SC2086 # CURL_OPTIONS word splitting is documented
-	result=$(curl $CURL_OPTIONS "$URL$TOKEN/getFile?file_id=$file_id")
+	result=$(curl $CURL_OPTIONS --config /dev/fd/3 3<<< "$(curl_config_url "$getfile_url")")
 	log "$result"
 	# {"ok":true,"result":{"file_id":"BQAav-HkXugI","file_size":282,"file_path":"documents/file_271.ini"}}
 	path=$(jq -r '.result.file_path' <<< "$result")
@@ -212,7 +366,9 @@ function receive_file {
 		echo "File $file_name already exists. This is unexpected, so I'm quitting now."
 		exit 1
 	fi
-	curl "$FILE_URL$TOKEN/$path" --output "$file_name"
+	local download_url="$FILE_URL$TOKEN/$path"
+	# shellcheck disable=SC2086 # CURL_OPTIONS word splitting is documented
+	curl $CURL_OPTIONS --output "$file_name" --config /dev/fd/3 3<<< "$(curl_config_url "$download_url")"
 	echo "File downloaded as $file_name"
 }
 
@@ -249,13 +405,19 @@ function check_file {
 	fi
 }
 
-while getopts ":pa:t:c:e:i:f:V:q:d:x:MHCrhlvjnRmDINT:" opt; do
+CLI_DISABLE_PREVIEW=false
+CLI_DISABLE_NOTIFICATION=false
+
+while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
 	case $opt in
 		t)
 			TOKEN="$OPTARG"
 			;;
 		c)
 			CHATS+=("$OPTARG")
+			;;
+		g)
+			CONFIG_FILE="$OPTARG"
 			;;
 		e)
 			EDIT_TARGETS+=("$OPTARG")
@@ -281,6 +443,10 @@ while getopts ":pa:t:c:e:i:f:V:q:d:x:MHCrhlvjnRmDINT:" opt; do
 			;;
 		i)
 			IMAGE_FILE="$OPTARG"
+			;;
+		A)
+			ACTION="set_avatar"
+			AVATAR_FILE="$OPTARG"
 			;;
 		f)
 			DOCUMENT_FILE="$OPTARG"
@@ -320,11 +486,22 @@ while getopts ":pa:t:c:e:i:f:V:q:d:x:MHCrhlvjnRmDINT:" opt; do
 		m)
 			ACTION="receive_message"
 			;;
+		u)
+			ACTION="fetch_updates"
+			;;
+		o)
+			UPDATES_OFFSET="$OPTARG"
+			;;
+		w)
+			UPDATES_TIMEOUT="$OPTARG"
+			;;
 		D)
 			DISABLE_WEB_PAGE_PREVIEW=true
+			CLI_DISABLE_PREVIEW=true
 			;;
 		N)
 			DISABLE_NOTIFICATION=true
+			CLI_DISABLE_NOTIFICATION=true
 			;;
 		T)
 			TITLE="$OPTARG"
@@ -349,12 +526,22 @@ if [ "$CRON_MODE" -eq 1 ] && [ "$CODE_MODE" -eq 1 ]; then
 	exit 1
 fi
 
-# -e targets are "chat_id:message_id" pairs (chat_id may be negative).
+if [ -n "$UPDATES_OFFSET" ] && ! [[ "$UPDATES_OFFSET" =~ ^-?[0-9]+$ ]]; then
+	echo "Invalid -o offset '$UPDATES_OFFSET' - expected an integer." >&2
+	exit 2
+fi
+
+if [ -n "$UPDATES_TIMEOUT" ] && ! [[ "$UPDATES_TIMEOUT" =~ ^[0-9]+$ ]]; then
+	echo "Invalid -w timeout '$UPDATES_TIMEOUT' - expected non-negative seconds." >&2
+	exit 2
+fi
+
+# -e targets are "chat_id:message_id" pairs (chat_id may be negative or @channel).
 EDIT_MODE=false
 if [ ${#EDIT_TARGETS[@]} -gt 0 ]; then
 	EDIT_MODE=true
 	for target in "${EDIT_TARGETS[@]}"; do
-		if ! [[ "$target" =~ ^-?[0-9]+:[0-9]+$ ]]; then
+		if ! [[ "$target" =~ ^(@[A-Za-z0-9_]{4,}|-?[0-9]+):[0-9]+$ ]]; then
 			echo "Invalid -e target '$target' - expected <chat_id>:<message_id>."
 			exit 1
 		fi
@@ -366,33 +553,60 @@ fi
 #   config files < environment variables < command-line options.
 CLI_TOKEN="$TOKEN"
 CLI_CHATS=("${CHATS[@]}")
-ENV_TOKEN="$TELEGRAM_TOKEN"
-ENV_CHAT="$TELEGRAM_CHAT"
+ENV_TOKEN="${TELEGRAM_TOKEN:-}"
+ENV_CHAT="${TELEGRAM_CHAT:-}"
 
-log "Importing config file(s)..."
+if [ -n "$CONFIG_FILE" ]; then
+	log "Importing isolated config file $CONFIG_FILE..."
+	if [ -d "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; then
+		echo "Cannot read config file '$CONFIG_FILE'." >&2
+		exit 1
+	fi
+	# shellcheck source=/dev/null
+	if ! bash -n "$CONFIG_FILE" 2>/dev/null || ! ( set -e; source "$CONFIG_FILE" >/dev/null 2>&1 ); then
+		echo "Invalid config file '$CONFIG_FILE'." >&2
+		exit 1
+	fi
+	# Ignore inherited TELEGRAM_* environment variables in isolated -g mode.
+	TOKEN=""
+	CHATS=()
+	TELEGRAM_TOKEN=""
+	TELEGRAM_CHAT=""
+	TELEGRAM_DISABLE_WEB_PAGE_PREVIEW=""
+	TELEGRAM_DISABLE_NOTIFICATION=""
+	# shellcheck source=/dev/null
+	source "$CONFIG_FILE" || {
+		echo "Failed to load config file '$CONFIG_FILE'." >&2
+		exit 1
+	}
+	[ -z "$TOKEN" ] && TOKEN="$TELEGRAM_TOKEN"
+	[ ${#CHATS[@]} -eq 0 ] && [ -n "$TELEGRAM_CHAT" ] && read -ra CHATS <<< "$TELEGRAM_CHAT"
+else
+	log "Importing config file(s)..."
 
-# shellcheck source=/dev/null
-[ -r /etc/telegram.sh.conf ] && source /etc/telegram.sh.conf
-# shellcheck source=/dev/null
-[ -r ~/.telegram.sh ] && source ~/.telegram.sh
-# shellcheck source=/dev/null
-[ -r ~/.telegram.sh.conf ] && source ~/.telegram.sh.conf
-# shellcheck source=/dev/null
-[ -r "$(dirname "$0")/.telegram.sh.conf" ] && source "$(dirname "$0")/.telegram.sh.conf"
+	# shellcheck source=/dev/null
+	[ -r /etc/telegram.sh.conf ] && source /etc/telegram.sh.conf
+	# shellcheck source=/dev/null
+	[ -r ~/.telegram.sh ] && source ~/.telegram.sh
+	# shellcheck source=/dev/null
+	[ -r ~/.telegram.sh.conf ] && source ~/.telegram.sh.conf
+	# shellcheck source=/dev/null
+	[ -r "$(dirname "$0")/.telegram.sh.conf" ] && source "$(dirname "$0")/.telegram.sh.conf"
 
-# 1) Lowest priority: config files (TOKEN=/CHATS=(...) set directly, or via
-#    the TELEGRAM_TOKEN / TELEGRAM_CHAT variables).
-[ -z "$TOKEN" ] && TOKEN="$TELEGRAM_TOKEN"
-[ ${#CHATS[@]} -eq 0 ] && read -ra CHATS <<< "$TELEGRAM_CHAT"
-# 2) Environment variables override config files.
-[ -n "$ENV_TOKEN" ] && TOKEN="$ENV_TOKEN"
-[ -n "$ENV_CHAT" ] && read -ra CHATS <<< "$ENV_CHAT"
+	# 1) Lowest priority: config files (TOKEN=/CHATS=(...) set directly, or via
+	#    the TELEGRAM_TOKEN / TELEGRAM_CHAT variables).
+	[ -z "$TOKEN" ] && TOKEN="$TELEGRAM_TOKEN"
+	[ ${#CHATS[@]} -eq 0 ] && read -ra CHATS <<< "$TELEGRAM_CHAT"
+	# 2) Environment variables override config files.
+	[ -n "$ENV_TOKEN" ] && TOKEN="$ENV_TOKEN"
+	[ -n "$ENV_CHAT" ] && read -ra CHATS <<< "$ENV_CHAT"
+fi
 # 3) Command-line options override everything.
 [ -n "$CLI_TOKEN" ] && TOKEN="$CLI_TOKEN"
 [ ${#CLI_CHATS[@]} -gt 0 ] && CHATS=("${CLI_CHATS[@]}")
 
-[ -n "$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW" ] && DISABLE_WEB_PAGE_PREVIEW="$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW"
-[ -n "$TELEGRAM_DISABLE_NOTIFICATION" ] && DISABLE_NOTIFICATION="$TELEGRAM_DISABLE_NOTIFICATION"
+[ -n "$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW" ] && [ "$CLI_DISABLE_PREVIEW" != true ] && DISABLE_WEB_PAGE_PREVIEW="$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW"
+[ -n "$TELEGRAM_DISABLE_NOTIFICATION" ] && [ "$CLI_DISABLE_NOTIFICATION" != true ] && DISABLE_NOTIFICATION="$TELEGRAM_DISABLE_NOTIFICATION"
 
 log "TOKEN is now $TOKEN"
 log "CHATS is now ${CHATS[*]}"
@@ -423,6 +637,16 @@ fi
 if [ "$ACTION" = "receive_message" ]; then
 	receive_message
 	exit 0
+fi
+
+if [ "$ACTION" = "fetch_updates" ]; then
+	fetch_updates
+	exit 0
+fi
+
+if [ "$ACTION" = "set_avatar" ]; then
+	set_avatar
+	exit $?
 fi
 
 shift $((OPTIND - 1))
@@ -488,15 +712,6 @@ fi
 # stays a plain string: it is a documented user knob for simple extra
 # options (proxy, timeouts) and is word-split on purpose.
 CURL_ARGS=()
-
-# curl's --form parser accepts a quoted filename after @ ("..."), which makes
-# spaces, commas and semicolons in paths safe. Escape per curl's quoting rules.
-function form_file_arg {
-	local path="$2"
-	path="${path//\\/\\\\}"
-	path="${path//\"/\\\"}"
-	printf '%s=@"%s"' "$1" "$path"
-}
 
 # Minimal JSON string escaper for values embedded in InputMedia objects.
 function json_escape {
@@ -603,67 +818,27 @@ fi
 # RETRY_DELAY may come from a config file - guard against non-numeric values.
 [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || RETRY_DELAY=2
 
-# Classify one send attempt.
-#   Args:  <curl_exit_status> <response_body>
-#   Sets:  SEND_ERROR    - empty on success, else a human-readable reason
-#          SEND_RETRYABLE - "true" only for transient failures worth retrying
-#          RETRY_AFTER   - seconds requested by Telegram on 429 (0 otherwise)
-evaluate_response() {
-	local status="$1" response="$2" ok code desc
-	SEND_ERROR=""; SEND_RETRYABLE=false; RETRY_AFTER=0
-
-	# curl itself failed (network / proxy / timeout) -> always transient.
-	if [ "$status" -ne 0 ]; then
-		SEND_ERROR="curl error (exit $status)"
-		SEND_RETRYABLE=true
-		return
-	fi
-
-	if [ "$HAS_JQ" = true ]; then
-		ok=$(jq -r '.ok' <<< "$response" 2>/dev/null)
-		code=$(jq -r '.error_code // empty' <<< "$response" 2>/dev/null)
-		desc=$(jq -r '.description // empty' <<< "$response" 2>/dev/null)
-		RETRY_AFTER=$(jq -r '.parameters.retry_after // 0' <<< "$response" 2>/dev/null)
-	else
-		[[ "$response" == '{"ok":true'* ]] && ok=true || ok=false
-		code=$(sed -n 's/.*"error_code":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
-		RETRY_AFTER=$(sed -n 's/.*"retry_after":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
-		desc="$response"
-	fi
-	[[ "$RETRY_AFTER" =~ ^[0-9]+$ ]] || RETRY_AFTER=0
-
-	[ "$ok" = true ] && return   # success
-
-	SEND_ERROR="Telegram error${code:+ $code}${desc:+: $desc}"
-	# Retry only transient API failures: 429 (rate limit) and 5xx (server side).
-	# Other errors (400/401/403/404 ...) are permanent -> fail fast, no retry.
-	# If the code can't be determined, be safe and treat it as retryable.
-	if [ "$code" = 429 ] || [[ "$code" =~ ^5[0-9][0-9]$ ]] || [ -z "$code" ]; then
-		SEND_RETRYABLE=true
-	fi
-}
-
 # Deliver the message to a single recipient, with retries.
 #   Arg:    <chat_id>  (in edit mode: <chat_id>:<message_id>)
 #   Return: 0 if delivered, non-zero otherwise. Progress goes to stderr.
 send_to_chat() {
-	local id="$1" response status attempt=0 delay args mid
+	local id="$1" response status attempt=0 delay args mid target_url
 	# shellcheck disable=SC2206 # CURL_OPTIONS is a user knob; word splitting is documented
 	args=($CURL_OPTIONS)
 	args+=("${CURL_ARGS[@]}" --form-string "chat_id=${id%%:*}")
 	[ "$EDIT_MODE" = true ] && args+=(--form-string "message_id=${id##*:}")
-	args+=("$URL$TOKEN/$METHOD")
+	target_url="$URL$TOKEN/$METHOD"
 	while [ "$attempt" -lt "$RETRIES" ]; do
 		attempt=$((attempt + 1))
 
 		if [ "$DRY_RUN" = true ]; then
-			echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")")"
+			echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
 			echo "     Text: $TEXT"
 			echo
 			return 0
 		fi
 
-		response=$(curl "${args[@]}" <<< "$TEXT")
+		response=$(curl "${args[@]}" --config /dev/fd/3 <<< "$TEXT" 3<<< "$(curl_config_url "$target_url")")
 		status=$?
 		log "Response was: $response"
 		evaluate_response "$status" "$response"
@@ -675,17 +850,18 @@ send_to_chat() {
 				else
 					mid=$(sed -n 's/.*"message_id":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response" | head -n1)
 				fi
+				[ -z "$mid" ] && [ "$EDIT_MODE" = true ] && mid="${id##*:}"
 				[ -n "$mid" ] && echo "msgid ${id%%:*} $mid"
 			fi
 			return 0
 		fi
 
 		if [ "$SEND_RETRYABLE" != true ]; then
-			echo "Chat $id: $SEND_ERROR - permanent, not retrying." >&2
+			echo "Chat $id: $(mask_token "$SEND_ERROR") - permanent, not retrying." >&2
 			return 1
 		fi
 
-		echo "Chat $id: attempt $attempt of $RETRIES failed. $SEND_ERROR" >&2
+		echo "Chat $id: attempt $attempt of $RETRIES failed. $(mask_token "$SEND_ERROR")" >&2
 		if [ "$attempt" -lt "$RETRIES" ]; then
 			delay="$RETRY_DELAY"
 			[ "$RETRY_AFTER" -gt "$delay" ] && delay="$RETRY_AFTER"
@@ -747,7 +923,7 @@ drain_queue() {
 		qtype=$(qfield type "$qf");  qfile=$(qfield file "$qf")
 		text=$(qfield text "$qf" | base64 -d 2>/dev/null)
 		pm=$(qfield parse_mode "$qf"); created=$(qfield created "$qf")
-		if ! [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && ( "$target" =~ ^-?[0-9]+$ || "$target" =~ ^-?[0-9]+:[0-9]+$ ) ]]; then
+		if ! [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$target" =~ ^(@[A-Za-z0-9_]{4,}|-?[0-9]+)(:[0-9]+)?$ ]]; then
 			echo "Dropping malformed queue entry $(basename "$qf")." >&2
 			rm -f "$qf"; continue
 		fi
@@ -760,12 +936,12 @@ drain_queue() {
 		now=$(date +%s); age=$((now - created))
 		if [ "$MAX_AGE" -gt 0 ] && [ "$age" -gt "$MAX_AGE" ]; then
 			# Expired: deliver the notice instead of the payload, best effort.
-			[ -n "$TEXT" ] && "$0" -t "$token" "${args[@]}" -a 1 "$TEXT" >/dev/null 2>&1
+			[ -n "$TEXT" ] && TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" -a 1 "$TEXT" >/dev/null 2>&1
 			echo "Expired queue entry $(basename "$qf") (age ${age}s > ${MAX_AGE}s)." >&2
 			rm -f "$qf"; continue
 		fi
 
-		args=(-t "$token" -a "$RETRIES" "${args[@]}")
+		args=(-a "$RETRIES" "${args[@]}")
 		case "$qtype" in
 			video)    args+=(-V "$qfile");;
 			photo)    args+=(-i "$qfile");;
@@ -773,7 +949,7 @@ drain_queue() {
 		esac
 		[ -n "$text" ] && args+=("$text")
 
-		out=$("$0" "${args[@]}" 2>&1); rc=$?
+		out=$(TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" 2>&1); rc=$?
 		if [ "$rc" -eq 0 ]; then
 			rm -f "$qf"
 		elif grep -qE "permanent, not retrying|does not exist|Invalid" <<< "$out"; then
