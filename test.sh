@@ -254,7 +254,69 @@ t "-A with -c calls setChatPhoto"           0 - -- \
 t "chat avatar curl argv has no synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_av_chat.argv
 t "chat avatar fd3 carries setChatPhoto"    0 "bot999888:SYNTHETIC_SVC_TOKEN/setChatPhoto" -- cat m_av_chat.fd3
 
-rm -rf mockbin svc.conf m_send* m_edit* m_upd* m_429* m_av* avatar.jpg
+# Verify relative `-g svc.conf` never picks up a same-named file from PATH,
+# accidental space after `=` fails without echoing secret, mid-file error before valid last line fails,
+# and `-g <conf> -q/-d` preserves isolated config URL without leaking token.
+mkdir -p pathdecoy q_iso fakehome
+cat > pathdecoy/svc.conf <<'EOF'
+TELEGRAM_TOKEN="111111:PATH_DECOY_TOKEN"
+TELEGRAM_CHAT="777777"
+EOF
+t "relative -g svc.conf ignores same-named file in PATH" 0 "msgid 424242 88" -- \
+	env PATH="$PWD/pathdecoy:$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_relpath" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":88}}' \
+	./telegram -g svc.conf -I "path check"
+t "relative -g used local token not PATH decoy" 0 "!PATH_DECOY_TOKEN" -- cat m_relpath.fd3
+
+cat > space_err.conf <<'EOF'
+TELEGRAM_TOKEN= 999888:SPACE_LEAK_SECRET
+TELEGRAM_CHAT="424242"
+EOF
+t "-g rejects space after = without leaking secret" 1 "!SPACE_LEAK_SECRET" -- \
+	./telegram -g space_err.conf -n "hi"
+
+cat > mid_err.conf <<'EOF'
+false
+TELEGRAM_TOKEN="999888:MID_FILE_SECRET"
+TELEGRAM_CHAT="424242"
+EOF
+t "-g mid-file failing command fails even with valid last line" 1 "Invalid config file" -- \
+	./telegram -g mid_err.conf -n "hi"
+
+cat > fakehome/.telegram.sh.conf <<'EOF'
+URL="https://wrong-default-host.example.test/bot"
+TELEGRAM_TOKEN="000000:WRONG_HOME_TOKEN"
+TELEGRAM_CHAT="999999"
+EOF
+cat > iso_q.conf <<'EOF'
+URL="https://isolated-svc.example.test/bot"
+TELEGRAM_TOKEN="999888:ISO_QUEUE_TOKEN"
+TELEGRAM_CHAT="424242"
+EOF
+t "-g queue buffers 503 failure" 1 "Queued 1 failed" -- \
+	env HOME="$PWD/fakehome" PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_q1" \
+	MOCK_RESP='{"ok":false,"error_code":503,"description":"Service Unavailable"}' \
+	./telegram -g iso_q.conf -a 1 -q q_iso "queued payload"
+t "-g drain preserves isolated config URL" 0 - -- \
+	env HOME="$PWD/fakehome" PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_qd" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":91}}' \
+	./telegram -g iso_q.conf -a 1 -d q_iso
+t "-g drain fd3 used isolated URL" 0 "https://isolated-svc.example.test/bot999888:ISO_QUEUE_TOKEN/sendMessage" -- cat m_qd.fd3
+t "-g drain curl argv has no queue token" 0 "!ISO_QUEUE_TOKEN" -- cat m_qd.argv
+t "-g drain curl env has no queue token"  0 "!ISO_QUEUE_TOKEN" -- cat m_qd.env
+
+# Also verify `-g <conf> -d <dir> -x 1` expiry notice uses isolated config URL without leaking token.
+env HOME="$PWD/fakehome" PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_qx1" \
+	MOCK_RESP='{"ok":false,"error_code":503,"description":"Service Unavailable"}' \
+	./telegram -g iso_q.conf -a 1 -q q_iso "soon expired" >/dev/null 2>&1 || true
+sed -i.bak 's/^created=.*/created=1/' q_iso/q-*.msg && rm -f q_iso/*.bak
+t "-g drain expiry notice preserves isolated URL" 0 "Expired queue entry" -- \
+	env HOME="$PWD/fakehome" PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_qxd" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":92}}' \
+	./telegram -g iso_q.conf -a 1 -d q_iso -x 10 "expired notice"
+t "-g drain expiry fd3 used isolated URL" 0 "https://isolated-svc.example.test/bot999888:ISO_QUEUE_TOKEN/sendMessage" -- cat m_qxd.fd3
+
+rm -rf mockbin pathdecoy q_iso fakehome svc.conf space_err.conf mid_err.conf iso_q.conf m_send* m_edit* m_upd* m_429* m_av* m_relpath* m_q* avatar.jpg
 
 ### Summary ###################################################################
 echo

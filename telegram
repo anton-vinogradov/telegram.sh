@@ -568,12 +568,22 @@ if [ "$CONFIG_FILE_GIVEN" = true ]; then
 		echo "Cannot read config file '$CONFIG_FILE'." >&2
 		exit 1
 	fi
+	_cfg_dir="$(cd -P -- "$(dirname -- "$CONFIG_FILE")" 2>/dev/null && pwd)"
+	if [ -z "$_cfg_dir" ]; then
+		echo "Cannot read config file '$CONFIG_FILE'." >&2
+		exit 1
+	fi
+	CONFIG_FILE="$_cfg_dir/$(basename -- "$CONFIG_FILE")"
 	if ! bash -n "$CONFIG_FILE" 2>/dev/null; then
 		echo "Invalid config file '$CONFIG_FILE'." >&2
 		exit 1
 	fi
+	if grep -Eq '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=[[:space:]]+[^[:space:]#]' "$CONFIG_FILE"; then
+		echo "Invalid assignment syntax in config file '$CONFIG_FILE'." >&2
+		exit 1
+	fi
 	# Strip both values and export attributes so child curl never inherits secrets in environ,
-	# and evaluate the config file exactly once.
+	# and evaluate the canonical config path once without PATH lookup or stderr secret leaks.
 	unset TOKEN CHATS TELEGRAM_TOKEN TELEGRAM_CHAT TELEGRAM_OWNER_ID TELEGRAM_DISABLE_WEB_PAGE_PREVIEW TELEGRAM_DISABLE_NOTIFICATION
 	TOKEN=""
 	CHATS=()
@@ -583,10 +593,13 @@ if [ "$CONFIG_FILE_GIVEN" = true ]; then
 	TELEGRAM_DISABLE_NOTIFICATION=""
 	_cfg_err=false
 	trap '_cfg_err=true' ERR
+	set -o errtrace
 	# shellcheck source=/dev/null
-	source "$CONFIG_FILE" || _cfg_err=true
+	source "$CONFIG_FILE" 2>/dev/null
+	_cfg_rc=$?
 	trap - ERR
-	if [ "$_cfg_err" = true ]; then
+	set +o errtrace
+	if [ "$_cfg_err" = true ] || [ "$_cfg_rc" -ne 0 ]; then
 		echo "Invalid config file '$CONFIG_FILE'." >&2
 		exit 1
 	fi
@@ -604,6 +617,12 @@ if [ "$CONFIG_FILE_GIVEN" = true ]; then
 	fi
 	[ -z "$TOKEN" ] && TOKEN="$TELEGRAM_TOKEN"
 	[ ${#CHATS[@]} -eq 0 ] && [ -n "$TELEGRAM_CHAT" ] && read -ra CHATS <<< "$TELEGRAM_CHAT"
+	if [[ "${_TG_QUEUE_TOKEN_FD:-}" =~ ^[0-9]+$ ]]; then
+		IFS= read -r _q_tok <&"$_TG_QUEUE_TOKEN_FD" || _q_tok=""
+		eval "exec ${_TG_QUEUE_TOKEN_FD}<&-" 2>/dev/null || true
+		unset _TG_QUEUE_TOKEN_FD
+		[ -n "$_q_tok" ] && TOKEN="$_q_tok"
+	fi
 else
 	log "Importing config file(s)..."
 
@@ -963,7 +982,13 @@ drain_queue() {
 		now=$(date +%s); age=$((now - created))
 		if [ "$MAX_AGE" -gt 0 ] && [ "$age" -gt "$MAX_AGE" ]; then
 			# Expired: deliver the notice instead of the payload, best effort.
-			[ -n "$TEXT" ] && TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" -a 1 "$TEXT" >/dev/null 2>&1
+			if [ -n "$TEXT" ]; then
+				if [ "$CONFIG_FILE_GIVEN" = true ]; then
+					_TG_QUEUE_TOKEN_FD=4 "$0" -g "$CONFIG_FILE" "${args[@]}" -a 1 "$TEXT" 4<<< "$token" >/dev/null 2>&1
+				else
+					TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" -a 1 "$TEXT" >/dev/null 2>&1
+				fi
+			fi
 			echo "Expired queue entry $(basename "$qf") (age ${age}s > ${MAX_AGE}s)." >&2
 			rm -f "$qf"; continue
 		fi
@@ -976,7 +1001,11 @@ drain_queue() {
 		esac
 		[ -n "$text" ] && args+=("$text")
 
-		out=$(TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" 2>&1); rc=$?
+		if [ "$CONFIG_FILE_GIVEN" = true ]; then
+			out=$(_TG_QUEUE_TOKEN_FD=4 "$0" -g "$CONFIG_FILE" "${args[@]}" 4<<< "$token" 2>&1); rc=$?
+		else
+			out=$(TELEGRAM_TOKEN="$token" TELEGRAM_CHAT="" "$0" "${args[@]}" 2>&1); rc=$?
+		fi
 		if [ "$rc" -eq 0 ]; then
 			rm -f "$qf"
 		elif grep -qE "permanent, not retrying|does not exist|Invalid" <<< "$out"; then
