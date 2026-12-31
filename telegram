@@ -174,10 +174,12 @@ evaluate_response() {
 		desc=$(jq -r '.description // empty' <<< "$response" 2>/dev/null)
 		RETRY_AFTER=$(jq -r '.parameters.retry_after // 0' <<< "$response" 2>/dev/null)
 	else
-		[[ "$response" == '{"ok":true'* ]] && ok=true || ok=false
-		code=$(sed -n 's/.*"error_code":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
-		RETRY_AFTER=$(sed -n 's/.*"retry_after":[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$response")
-		desc="$response"
+		local flat_resp="${response//$'\n'/ }"
+		flat_resp="${flat_resp//$'\r'/ }"
+		[[ "$flat_resp" =~ ^[[:space:]]*\{[[:space:]]*\"ok\"[[:space:]]*:[[:space:]]*true([[:space:],}]|$) ]] && ok=true || ok=false
+		code=$(sed -n 's/.*"error_code"[[:space:]]*:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$flat_resp" | head -n1)
+		RETRY_AFTER=$(sed -n 's/.*"retry_after"[[:space:]]*:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' <<< "$flat_resp" | head -n1)
+		desc=$(sed -n 's/.*"description"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$flat_resp" | head -n1)
 	fi
 	[[ "$RETRY_AFTER" =~ ^[0-9]+$ ]] || RETRY_AFTER=0
 
@@ -189,7 +191,9 @@ evaluate_response() {
 		return
 	fi
 
-	SEND_ERROR="Telegram error${code:+ $code}${desc:+: $desc}"
+	local retry_note=""
+	[ "$RETRY_AFTER" -gt 0 ] && retry_note=" (retry_after=$RETRY_AFTER)"
+	SEND_ERROR="Telegram error${code:+ $code}${desc:+: $desc}${retry_note}"
 	# Retry only transient API failures: 429 (rate limit) and 5xx (server side).
 	# Other errors (400/401/403/404 ...) are permanent -> fail fast, no retry.
 	# If the code can't be determined, be safe and treat it as retryable.
@@ -284,7 +288,7 @@ function set_avatar {
 		target_url="$URL$TOKEN/setChatPhoto"
 		for cid in "${CLI_CHATS[@]}"; do
 			# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
-			args=($CURL_OPTIONS --form-string "chat_id=$cid" --form "$(form_file_arg photo "$AVATAR_FILE")")
+			args=($CURL_OPTIONS --max-time 20 --form-string "chat_id=$cid" --form "$(form_file_arg photo "$AVATAR_FILE")")
 			if [ "$DRY_RUN" = true ]; then
 				echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
 				continue
@@ -303,7 +307,7 @@ function set_avatar {
 
 	target_url="$URL$TOKEN/setMyProfilePhoto"
 	# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
-	args=($CURL_OPTIONS --form-string 'photo={"type":"static","photo":"attach://tgavatar"}' --form "$(form_file_arg tgavatar "$AVATAR_FILE")")
+	args=($CURL_OPTIONS --max-time 20 --form-string 'photo={"type":"static","photo":"attach://tgavatar"}' --form "$(form_file_arg tgavatar "$AVATAR_FILE")")
 	if [ "$DRY_RUN" = true ]; then
 		echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
 		return 0
@@ -407,6 +411,7 @@ function check_file {
 
 CLI_DISABLE_PREVIEW=false
 CLI_DISABLE_NOTIFICATION=false
+CONFIG_FILE_GIVEN=false
 
 while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
 	case $opt in
@@ -417,6 +422,7 @@ while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
 			CHATS+=("$OPTARG")
 			;;
 		g)
+			CONFIG_FILE_GIVEN=true
 			CONFIG_FILE="$OPTARG"
 			;;
 		e)
@@ -556,29 +562,46 @@ CLI_CHATS=("${CHATS[@]}")
 ENV_TOKEN="${TELEGRAM_TOKEN:-}"
 ENV_CHAT="${TELEGRAM_CHAT:-}"
 
-if [ -n "$CONFIG_FILE" ]; then
+if [ "$CONFIG_FILE_GIVEN" = true ]; then
 	log "Importing isolated config file $CONFIG_FILE..."
-	if [ -d "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; then
+	if [ -z "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; then
 		echo "Cannot read config file '$CONFIG_FILE'." >&2
 		exit 1
 	fi
-	# shellcheck source=/dev/null
-	if ! bash -n "$CONFIG_FILE" 2>/dev/null || ! ( set -e; source "$CONFIG_FILE" >/dev/null 2>&1 ); then
+	if ! bash -n "$CONFIG_FILE" 2>/dev/null; then
 		echo "Invalid config file '$CONFIG_FILE'." >&2
 		exit 1
 	fi
-	# Ignore inherited TELEGRAM_* environment variables in isolated -g mode.
+	# Strip both values and export attributes so child curl never inherits secrets in environ,
+	# and evaluate the config file exactly once.
+	unset TOKEN CHATS TELEGRAM_TOKEN TELEGRAM_CHAT TELEGRAM_OWNER_ID TELEGRAM_DISABLE_WEB_PAGE_PREVIEW TELEGRAM_DISABLE_NOTIFICATION
 	TOKEN=""
 	CHATS=()
 	TELEGRAM_TOKEN=""
 	TELEGRAM_CHAT=""
 	TELEGRAM_DISABLE_WEB_PAGE_PREVIEW=""
 	TELEGRAM_DISABLE_NOTIFICATION=""
+	_cfg_err=false
+	trap '_cfg_err=true' ERR
 	# shellcheck source=/dev/null
-	source "$CONFIG_FILE" || {
-		echo "Failed to load config file '$CONFIG_FILE'." >&2
+	source "$CONFIG_FILE" || _cfg_err=true
+	trap - ERR
+	if [ "$_cfg_err" = true ]; then
+		echo "Invalid config file '$CONFIG_FILE'." >&2
 		exit 1
-	}
+	fi
+	export -n TOKEN TELEGRAM_TOKEN TELEGRAM_CHAT TELEGRAM_OWNER_ID TELEGRAM_DISABLE_WEB_PAGE_PREVIEW TELEGRAM_DISABLE_NOTIFICATION 2>/dev/null || true
+	if [ -n "$TOKEN" ] && [ -n "$TELEGRAM_TOKEN" ] && [ "$TOKEN" != "$TELEGRAM_TOKEN" ]; then
+		echo "Conflicting TOKEN and TELEGRAM_TOKEN in '$CONFIG_FILE'." >&2
+		exit 1
+	fi
+	if [ ${#CHATS[@]} -gt 0 ] && [ -n "$TELEGRAM_CHAT" ]; then
+		read -ra _tg_cfg_chats <<< "$TELEGRAM_CHAT"
+		if [ "${CHATS[*]}" != "${_tg_cfg_chats[*]}" ]; then
+			echo "Conflicting CHATS and TELEGRAM_CHAT in '$CONFIG_FILE'." >&2
+			exit 1
+		fi
+	fi
 	[ -z "$TOKEN" ] && TOKEN="$TELEGRAM_TOKEN"
 	[ ${#CHATS[@]} -eq 0 ] && [ -n "$TELEGRAM_CHAT" ] && read -ra CHATS <<< "$TELEGRAM_CHAT"
 else
@@ -604,6 +627,10 @@ fi
 # 3) Command-line options override everything.
 [ -n "$CLI_TOKEN" ] && TOKEN="$CLI_TOKEN"
 [ ${#CLI_CHATS[@]} -gt 0 ] && CHATS=("${CLI_CHATS[@]}")
+# Keep bot credentials out of child curl process environment when not running recursive drain_queue.
+if [ "$ACTION" != "drain" ]; then
+	export -n TOKEN TELEGRAM_TOKEN TELEGRAM_CHAT 2>/dev/null || true
+fi
 
 [ -n "$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW" ] && [ "$CLI_DISABLE_PREVIEW" != true ] && DISABLE_WEB_PAGE_PREVIEW="$TELEGRAM_DISABLE_WEB_PAGE_PREVIEW"
 [ -n "$TELEGRAM_DISABLE_NOTIFICATION" ] && [ "$CLI_DISABLE_NOTIFICATION" != true ] && DISABLE_NOTIFICATION="$TELEGRAM_DISABLE_NOTIFICATION"
