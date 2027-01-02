@@ -15,6 +15,7 @@ alerts, or grabbing a small file off a box when SCP is inconvenient.
 ## Features
 
 - Send **text**, **files** (`-f`), **images** (`-i`) and **videos** (`-V`).
+- Add **inline buttons** to text messages (`-K`) and acknowledge taps (`-Q`).
 - **Markdown** / **HTML** formatting, monospace code blocks, message titles.
 - Send to **multiple chats** in one call (`-c` repeated).
 - **Per-recipient retries** (`-a`) that retry only *transient* failures and
@@ -82,6 +83,8 @@ telegram [options] [message]
 | `-g <FILE>` | Load **only** this config file (isolated service mode). Ignores default config files and inherited `TELEGRAM_*` environment variables; exits non-zero if `FILE` cannot be read. |
 | `-e <CHAT:MSGID>` | **Edit** an existing message instead of sending. Repeatable; replaces `-c`. With `-V`/`-i`/`-f` the message *becomes* that media (`editMessageMedia` — this also turns a plain text message into a media message); with text only, the text is replaced (`editMessageText`). An unchanged edit (`message is not modified`) succeeds as a no-op (`exit 0`). |
 | `-I` | Print `msgid <chat> <message_id>` for every delivered message, so you can `-e` it later. |
+| `-K <JSON>` | Pass a `reply_markup` object when sending or editing text. For an edit, supply an inline keyboard. Incompatible with media and queueing. |
+| `-Q <QUERY_ID>` | Call `answerCallbackQuery` once. The optional message is a notification of up to 200 characters. Only `-t`, `-g`, `-n`, `-v` and `-j` apply. |
 | `-q <DIR>` | **Queue on failure** (store-and-forward): recipients that still fail after all retries are written to `DIR` as queue files. See [Offline queue](#offline-queue). |
 | `-d <DIR>` | **Drain** a queue directory: replay every queued delivery (oldest first, under a lock). |
 | `-x <SECONDS>` | With `-d`: entries older than this expire — the message argument is delivered as an expiry notice instead. |
@@ -100,7 +103,7 @@ telegram [options] [message]
 | `-N` | Silent notification (no sound). |
 | `-l` | List known chat ids. |
 | `-m` | Print the last received message: `<Message ID> <Sender ID> <Chat ID> <Text>`. |
-| `-u` | Fetch incoming message updates as raw JSON from `getUpdates` (combine with `-o` and `-w`). |
+| `-u` | Fetch `message`, `channel_post`, `my_chat_member` and `callback_query` updates as raw JSON from `getUpdates` (combine with `-o` and `-w`). |
 | `-o <OFFSET>` | Update offset for `-u` (acknowledges all updates with `update_id < OFFSET`). |
 | `-w <SECONDS>` | Long-polling wait timeout in seconds for `-u` (default: `0`). |
 | `-R` | Receive a file that was sent to the bot. |
@@ -258,6 +261,32 @@ make deploy 2>&1 | telegram -r -
 telegram -D "Docs: https://example.com/very/loud/page"
 ```
 
+### Inline buttons
+
+Send a question and save the chat and message IDs printed by `-I`. Run
+`-u` with the same bot token to receive button taps.
+
+```bash
+keyboard='{"inline_keyboard":[[{"text":"Use A","callback_data":"choose:a"},{"text":"Use B","callback_data":"choose:b"}]]}'
+telegram -c 12345 -I -K "$keyboard" "Which option?"
+telegram -u -w 15
+```
+
+In the returned `callback_query`, check the sender, chat, message and
+`data` against your pending question. Pass `callback_query.id` to `-Q`
+promptly to stop the spinner. Omit the text for a silent acknowledgement.
+When the choice is saved, edit the original message to remove the buttons.
+
+```bash
+# Example for a valid tap on message 77. Set query_id from callback_query.id.
+telegram -Q "$query_id" -- "Choice saved"
+telegram -e 12345:77 -K '{"inline_keyboard":[]}' "Selected A"
+```
+
+If you repeat a poll, use `-o` with the last processed `update_id` plus one
+to avoid processing the same tap twice. Handle repeated taps on an answered
+question without saving another choice.
+
 ### Files, images, video
 
 ```bash
@@ -395,6 +424,10 @@ docker run --rm telegram -t <TOKEN> -c <CHAT_ID> "Hello from Docker."
 ```
 
 ## Changelog
+
+### 0.14
+- Set or clear inline buttons with `-K` on text sends and edits.
+- Receive button taps with `-u` and acknowledge them with `-Q`.
 
 ### 0.13
 - **Isolated service config (`-g <file>`):** loads *only* `<file>`, fails fast

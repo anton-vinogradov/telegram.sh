@@ -183,6 +183,54 @@ t "send curl argv has no synthetic token"   0 "!SYNTHETIC_SVC_TOKEN" -- cat m_se
 t "send curl env has no synthetic token"    0 "!SYNTHETIC_SVC_TOKEN" -- cat m_send.env
 t "send fd3 carries target sendMessage URL" 0 "bot999888:SYNTHETIC_SVC_TOKEN/sendMessage" -- cat m_send.fd3
 t "send stdin carries message body"         0 "hello board" -- cat m_send.stdin
+t "ordinary sends omit reply_markup"        0 "!reply_markup" -- cat m_send.argv
+
+### Inline keyboards and button acknowledgements ##############################
+keyboard='{"inline_keyboard":[[{"text":"Use A; B","callback_data":"choose:1"}]]}'
+t "-K sends an inline keyboard with text"   0 "msgid 424242 77" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_keys" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":77}}' \
+	./telegram -g svc.conf -I -K "$keyboard" "Choose"
+t "-K passes literal JSON"                  0 "--form-string reply_markup=$keyboard" -- cat m_keys.argv
+t "-K does not change the message"          0 "Choose" -- cat m_keys.stdin
+t "-K allows removing buttons on edit"      0 - -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_clear" \
+	MOCK_RESP='{"ok":true,"result":{"message_id":77}}' \
+	./telegram -g svc.conf -e 424242:77 -K '{"inline_keyboard":[]}' "Chosen"
+t "-K clears the keyboard"                  0 'reply_markup={"inline_keyboard":[]}' -- cat m_clear.argv
+t "-K keeps the text edit method"           0 "/editMessageText" -- cat m_clear.fd3
+t "-K rejects media"                        2 "-K" -- ./telegram -g svc.conf -n -K "$keyboard" -f "my file.txt" caption
+t "-K rejects empty markup"                 2 "-K" -- ./telegram -g svc.conf -n -K "" "Choose"
+t "-K rejects actions"                      2 "-K" -- ./telegram -g svc.conf -n -u -K "$keyboard"
+t "-K rejects queueing"                     2 "-K" -- ./telegram -g svc.conf -n -q qdir -K "$keyboard" "Choose"
+
+t "-Q acknowledges a button tap"            0 "!SYNTHETIC_SVC_TOKEN" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_ack" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":true,"result":true}' \
+	./telegram -g svc.conf -v -Q 123 -- "Answer saved"
+t "-Q calls answerCallbackQuery"            0 "/answerCallbackQuery" -- cat m_ack.fd3
+t "-Q uses the query ID"                    0 "--form-string callback_query_id=123" -- cat m_ack.argv
+t "-Q sends the notification"               0 "--form-string text=Answer saved" -- cat m_ack.argv
+t "-Q ignores configured chats"             0 "!chat_id=" -- cat m_ack.argv
+t "-Q keeps tokens out of curl arguments"   0 "!SYNTHETIC_SVC_TOKEN" -- cat m_ack.argv
+t "-Q keeps tokens out of curl environment" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_ack.env
+t "-Q works without a chat or text"         0 "!text=" -- ./telegram -t SECRET -n -Q 123
+t "-Q dry run masks tokens"                 0 "!SYNTHETIC_SVC_TOKEN" -- ./telegram -g svc.conf -n -Q 123
+t "-Q rejects an empty ID"                  2 "-Q" -- ./telegram -g svc.conf -n -Q "" accepted
+t "-Q rejects explicit recipients"          2 "-Q" -- ./telegram -g svc.conf -n -Q 123 -c 424242 accepted
+t "-Q rejects a preceding poll flag"        2 "-Q" -- ./telegram -g svc.conf -n -u -Q 123
+t "-Q rejects a following poll flag"        2 "-Q" -- ./telegram -g svc.conf -n -Q 123 -u
+t "-Q rejects multiple notifications"      2 "-Q" -- ./telegram -g svc.conf -n -Q 123 -- "one" "two"
+t "-Q rejects multiple callback IDs"        2 "-Q" -- ./telegram -g svc.conf -n -Q 123 -Q 456
+t "-Q cannot edit a message"                2 "-Q" -- ./telegram -g svc.conf -n -Q 123 -e 424242:77 accepted
+t "-Q rejects expired callbacks"            1 "Telegram error 400" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_expired" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":false,"error_code":400,"description":"Bad Request: query is too old"}' \
+	./telegram -g svc.conf -j -Q 123
+t "-Q error output masks token"             1 "!SYNTHETIC_SVC_TOKEN" -- \
+	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_ackerror" MOCK_READ_STDIN=0 \
+	MOCK_RESP='{"ok":false,"error_code":401,"description":"Unauthorized 999888:SYNTHETIC_SVC_TOKEN"}' \
+	./telegram -g svc.conf -Q 123
 
 t "-e message is not modified exits 0 and keeps msgid" 0 "msgid 424242 77" -- \
 	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_edit_same" \
@@ -215,6 +263,7 @@ t "-u getUpdates with -o and -w outputs JSON" 0 '"update_id":105' -- \
 t "getUpdates curl argv has no synthetic token" 0 "!SYNTHETIC_SVC_TOKEN" -- cat m_upd.argv
 t "getUpdates curl argv extends max-time for -w" 0 "--max-time 30" -- cat m_upd.argv
 t "getUpdates fd3 carries offset and timeout" 0 "&offset=105&timeout=15" -- cat m_upd.fd3
+t "-u requests button taps"                 0 "%22callback_query%22" -- cat m_upd.fd3
 t "-u without jq accepts spaced ok: true"   0 '"update_id": 106' -- \
 	env PATH="$PWD/mockbin:$PATH" MOCK_LOG="$PWD/m_upd_sp" MOCK_READ_STDIN=0 \
 	MOCK_RESP='{"ok": true, "result": [{"update_id": 106}]}' \

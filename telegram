@@ -13,12 +13,14 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-VERSION="0.13"
+VERSION="0.14"
 TOKEN=""
 CHATS=()
 CONFIG_FILE=""
 EDIT_TARGETS=()
 PRINT_MSG_ID=false
+REPLY_MARKUP=""
+CALLBACK_QUERY_ID=""
 UPDATES_OFFSET=""
 UPDATES_TIMEOUT=""
 QUEUE_DIR=""
@@ -69,6 +71,9 @@ function help {
 	echo "                     replaced (editMessageText). Message text/caption comes from the message argument."
 	echo "    -I               After each successful send, print 'msgid <chat> <message_id>' to stdout, so callers"
 	echo "                     can edit the message later with -e."
+	echo "    -K <JSON>        Set reply_markup for a text send or edit without queueing. Use an empty inline_keyboard"
+	echo "                     to clear buttons."
+	echo "    -Q <QUERY_ID>    Acknowledge a callback_query from -u. Optional message text appears as a notification."
 	echo "    -q <DIR>         Queue on failure (store-and-forward): recipients that still fail after all retries"
 	echo "                     are written to DIR as queue files (one per recipient, includes the token - keep DIR"
 	echo "                     private!). Deliver them later with -d."
@@ -100,7 +105,7 @@ function help {
 	echo "    -N               Disables notifications on clients. Users will receive a notification with no sound."
 	echo "                     Can also be set in config as TELEGRAM_DISABLE_NOTIFICATION=true (see ENVIRONMENT)"
 	echo "    -m               Outputs the last received message. Format is: <Message ID> <Sender ID> <Chat ID> <Text>"
-	echo "    -u               Fetch incoming message updates as raw JSON from getUpdates (combine with -o and -w)."
+	echo "    -u               Fetch messages and button taps as raw JSON from getUpdates (combine with -o and -w)."
 	echo "    -o <OFFSET>      Update offset for -u (acknowledges all updates with update_id < OFFSET)."
 	echo "    -w <SECONDS>     Long-polling wait timeout in seconds for -u (default: 0)."
 	echo
@@ -112,7 +117,7 @@ function help {
 	echo "Message can be '-', in that case STDIN will be used."
 	echo
 	echo "ENVIRONMENT"
-	echo "    TOKEN and CHAT_ID are required. You can set them in six different ways:"
+	echo "    Sending requires TOKEN and CHAT_ID. Polling and -Q need only TOKEN. You can set them in six ways:"
 	echo "      1) globally in /etc/telegram.sh.conf"
 	echo "      2) user-local in ~/.telegram.sh"
 	echo "      3) user-local in ~/.telegram.sh.conf"
@@ -253,7 +258,7 @@ function receive_message {
 }
 
 function fetch_updates {
-	local qs="allowed_updates=%5B%22message%22%2C%22channel_post%22%2C%22my_chat_member%22%5D" target_url args response status
+	local qs="allowed_updates=%5B%22message%22%2C%22channel_post%22%2C%22my_chat_member%22%2C%22callback_query%22%5D" target_url args response status
 	[ -n "$UPDATES_OFFSET" ]  && qs+="&offset=$UPDATES_OFFSET"
 	[ -n "$UPDATES_TIMEOUT" ] && qs+="&timeout=$UPDATES_TIMEOUT"
 	target_url="$URL$TOKEN/getUpdates?$qs"
@@ -279,6 +284,26 @@ function fetch_updates {
 		exit 1
 	fi
 	printf '%s\n' "$response"
+}
+
+function answer_callback_query {
+	local args response status target_url="$URL$TOKEN/answerCallbackQuery"
+	# shellcheck disable=SC2206 # CURL_OPTIONS word splitting is documented
+	args=($CURL_OPTIONS --form-string "callback_query_id=$CALLBACK_QUERY_ID")
+	[ -n "$TEXT" ] && args+=(--form-string "text=$TEXT")
+	if [ "$DRY_RUN" = true ]; then
+		echo "Executing: curl$(mask_token "$(printf ' %q' "${args[@]}")") --config /dev/fd/3 ($(mask_token "$target_url"))"
+		return 0
+	fi
+	response=$(curl "${args[@]}" --config /dev/fd/3 3<<< "$(curl_config_url "$target_url")")
+	status=$?
+	log "Response was: $response"
+	evaluate_response "$status" "$response"
+	if [ -n "$SEND_ERROR" ]; then
+		echo "answerCallbackQuery failed: $(mask_token "$SEND_ERROR")" >&2
+		return 1
+	fi
+	return 0
 }
 
 function set_avatar {
@@ -412,8 +437,13 @@ function check_file {
 CLI_DISABLE_PREVIEW=false
 CLI_DISABLE_NOTIFICATION=false
 CONFIG_FILE_GIVEN=false
+CALLBACK_CONFLICT=""
 
-while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
+while getopts ":pa:t:c:g:e:K:Q:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
+	case $opt in
+		t|g|n|v|j|Q) ;;
+		*) CALLBACK_CONFLICT="$opt" ;;
+	esac
 	case $opt in
 		t)
 			TOKEN="$OPTARG"
@@ -430,6 +460,20 @@ while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
 			;;
 		I)
 			PRINT_MSG_ID=true
+			;;
+		K)
+			if [ -n "$REPLY_MARKUP" ] || ! [[ "$OPTARG" =~ ^[[:space:]]*\{.*\}[[:space:]]*$ ]]; then
+				echo "Provide one -K JSON object for reply_markup." >&2
+				exit 2
+			fi
+			REPLY_MARKUP="$OPTARG"
+			;;
+		Q)
+			if [ -n "$CALLBACK_QUERY_ID" ] || [[ "$OPTARG" =~ ^[[:space:]]*$ ]]; then
+				echo "Provide one nonempty -Q callback query ID." >&2
+				exit 2
+			fi
+			CALLBACK_QUERY_ID="$OPTARG"
 			;;
 		q)
 			QUEUE_DIR="$OPTARG"
@@ -526,6 +570,19 @@ while getopts ":pa:t:c:g:e:i:A:f:V:q:d:x:o:w:MHCrhlvjnRmuDINT:" opt; do
 			;;
 	esac
 done
+
+if [ -n "$CALLBACK_QUERY_ID" ]; then
+	if [ -n "$CALLBACK_CONFLICT" ]; then
+		echo "Cannot combine -Q with -$CALLBACK_CONFLICT." >&2
+		exit 2
+	fi
+	ACTION="answer_callback_query"
+fi
+
+if [ -n "$REPLY_MARKUP" ] && [ -n "$ACTION$VIDEO_FILE$IMAGE_FILE$DOCUMENT_FILE$QUEUE_DIR" ]; then
+	echo "-K supports text sends and edits without queueing." >&2
+	exit 2
+fi
 
 if [ "$CRON_MODE" -eq 1 ] && [ "$CODE_MODE" -eq 1 ]; then
 	echo "You can either use -C or -r, but not both."
@@ -701,6 +758,15 @@ log "Text: $TEXT"
 
 [ "$TEXT" = "-" ] && TEXT=$(</dev/stdin)
 
+if [ "$ACTION" = "answer_callback_query" ]; then
+	if [ "$#" -gt 1 ]; then
+		echo "-Q accepts at most one notification text." >&2
+		exit 2
+	fi
+	answer_callback_query
+	exit $?
+fi
+
 log "Text: $TEXT"
 
 if [ $CODE_MODE -eq 1 ]; then
@@ -855,6 +921,8 @@ fi
 # Edits never trigger notifications, so this only applies to fresh sends.
 [ "$DISABLE_NOTIFICATION" = true ] && CURL_ARGS+=(--form-string "disable_notification=true")
 fi
+
+[ -n "$REPLY_MARKUP" ] && CURL_ARGS+=(--form-string "reply_markup=$REPLY_MARKUP")
 
 if [ "$METHOD" != "sendMessage" ] && [ "$METHOD" != "editMessageText" ] && [ ${#TEXT} -gt 1024 ]; then
 	echo "Warning: caption is ${#TEXT} characters, Telegram's limit is 1024 - the API will likely reject this message." >&2
